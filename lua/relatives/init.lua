@@ -1,94 +1,127 @@
 local M = {}
 local function noop() end
 
-local log = { debug = noop, trace = noop, info = noop, warn = noop, error = noop, fatal = noop, needs_initialization = true, }
+local log = { debug = noop, trace = noop, info = noop, warn = noop, error = noop, fatal = noop }
 
-local function init_log_if_needed()
-    if log.needs_initialization then
-        local ok, pl = pcall(require, 'plenary.log')
-        if ok then
-            log = pl.new({
-                plugin = 'relatives',
-                use_console = false,
-                level = vim.g.relatives_log_level or "warn"
-            })
-        else
-            log.needs_initialization = false
-        end
-    end
+local function init_log(level, notify_level)
+	local ok, pl = pcall(require, "plenary.log")
+	if ok then
+		log = pl.new({
+			plugin = "relatives",
+			use_console = false,
+			level = level,
+		})
+	end
 end
 
-M.select_related = function(opts)
-    init_log_if_needed()
-    log.debug('Options', opts)
-    local mapping = (opts and opts.mapping) or vim.g.relatives_mapping
-    log.debug('Mapping', mapping)
-    if not opts then
-        opts = {}
-    end
-    if (mapping == nil) or (next(mapping) == nil) then
-        log.error("Mapping for relatives not defined")
-        if vim.g.relatives_notify then
-            vim.notify("Mapping for relatives not defined", "error")
-        end
-    end
-    local ok, telescope = pcall(require, 'telescope.builtin')
-    if not ok then
-        log.error("Telescope not found")
-        if vim.g.relatives_notify then
-            vim.notify("Telescope not found")
-        end
-    end
+local function load_project_level_config()
+	local config_path = vim.fn.getcwd() .. "/.git/relatives.lua"
+	local stat = (vim.uv or vim.loop).fs_stat(config_path)
+	if stat and stat.type == "file" then
+		log.debug("Loading project level config from", config_path)
+		local ok, config = pcall(dofile, config_path)
+		if not ok then
+			return nil
+		else
+			return config
+		end
+	end
+end
 
-    local current = vim.fn.fnamemodify(vim.fn.expand('%'), ':~:.')
-    local resolved = {}
-    for k, v in pairs(mapping) do
-        local wo_placeholder = k
-        local ptrn = vim.fn.glob2regpat(wo_placeholder)
-        for i=1,9 do
-            ptrn = ptrn:gsub('=' .. i, '\\([^/]*\\)')
+M.setup = function(opts)
+	if opts and opts.log_level then
+		init_log(opts.log_level)
+	else
+		if vim.g.relatives_log_level then
+			init_log(vim.g.relatives_log_level)
+		else
+			init_log("warn")
+		end
+	end
+end
 
-        end
-        local matched = vim.fn.matchlist(current, ptrn)
-        if #matched > 0 then
-            log.debug("Searching for relatives of ", current, "which is", v, "according to", ptrn, ' => ', matched[2])
-            for ik, iv in pairs(mapping) do
-                for ip, vp in ipairs(matched) do
-                    if ip > 1 then
-                        if #vp > 0 then
-                            local to_find = ik:gsub('=' .. (ip - 1), vp)
-                            resolved[to_find] = iv
-                        end
-                    end
-                end
-            end
-        end
-    end
+local function get_mapping(opts)
+	local mapping = (opts and opts.mapping)
+	if not mapping then
+		local project_config = load_project_level_config()
+		if project_config and project_config.mapping then
+			mapping = project_config.mapping
+		else
+			mapping = vim.g.relatives_mapping
+		end
+	end
+	return mapping
+end
 
-    local matchers = {}
-    for k, v in pairs(resolved) do
-        log.debug("Resolved", k, v, vim.fn.glob2regpat(k))
-        table.insert(matchers, vim.fn.glob2regpat(k))
-    end
+M.generate_filter = function(opts)
+	log.debug("Options", opts)
+	local mapping = get_mapping(opts)
+	if (mapping == nil) or (next(mapping) == nil) then
+		log.warn("Mapping for relatives not defined")
+		return nil
+	end
+	log.debug("Mapping", mapping)
 
-    local orig_entry_maker = opts.entry_maker or require('telescope.make_entry').gen_from_file(opts)
+	local current = opts and opts.file or vim.fn.fnamemodify(vim.fn.expand("%"), ":~:.")
+	if not current or #current == 0 then
+		log.warn("Current file name is empty")
+		return nil
+	end
 
-    local relatives_maker = function(line)
-        local found = false
-        for _, v in ipairs(matchers) do
-            local m = vim.fn.match(line, v)
-            if m > -1 then
-                found = true
-            end
-        end
-        if found then
-            return orig_entry_maker(line)
-        else
-            return
-        end
-    end
-    opts.entry_maker = relatives_maker
-    telescope.find_files(opts)
+	local resolved = {}
+	for k, v in pairs(mapping) do
+		local wo_placeholder = k
+		local ptrn = vim.fn.glob2regpat(wo_placeholder)
+		for i = 1, 9 do
+			ptrn = ptrn:gsub("=" .. i, "\\([^/]*\\)")
+		end
+		local matched = vim.fn.matchlist(current, ptrn)
+		if #matched > 0 then
+			log.debug("Searching for relatives of ", current, "which is", v, "according to", ptrn, " => ", matched[2])
+			for ik, iv in pairs(mapping) do
+				for ip, vp in ipairs(matched) do
+					if ip > 1 then
+						if #vp > 0 then
+							local to_find = ik:gsub("=" .. (ip - 1), vp)
+							resolved[to_find] = iv
+						end
+					end
+				end
+			end
+		end
+	end
+	if next(resolved) == nil then
+		log.warn("No relatives found for current file", current)
+		return nil
+	end
+
+	local matchers = {}
+	for k, v in pairs(resolved) do
+		local compiled = vim.fn.glob2regpat(k)
+		compiled = compiled:gsub("%%", "%%%%") -- preserve literal % in the pattern
+		compiled = compiled:gsub("\\", "%%") -- replace regex escape with lua pattern escape
+		compiled = compiled:gsub("[%-%+]", "%%%1") -- escape - and + in the pattern
+		log.debug("Resolved", k, v, compiled)
+		matchers[compiled] = compiled
+	end
+	local cnt = 0
+	for _, v in pairs(matchers) do
+		log.debug("Matcher", v)
+		cnt = cnt + 1
+	end
+	log.debug("Total matchers", cnt)
+
+	local filter = function(path)
+		for _, v in pairs(matchers) do
+			if path then
+				if path:match(v) then
+					return true
+				end
+			end
+		end
+		return false
+	end
+	return filter
 end
 
 return M
