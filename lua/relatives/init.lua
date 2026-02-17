@@ -77,6 +77,11 @@ M.generate_filter = function(opts)
         return nil
     end
 
+    -- Here magic happens: we convert the mapping patterns into regexes and try
+    -- to match the current file against them. Placeholders like =1, =2, etc. are replaced
+    -- with regex groups that capture the corresponding parts of the file path. If we find
+    -- a match, we extract the placeholders and use them to generate new patterns for the relatives.
+    -- Not sure if patterns beyond =1 work, need to test it more.
     local resolved = {}
     for k, v in pairs(mapping) do
         local wo_placeholder = k
@@ -104,6 +109,9 @@ M.generate_filter = function(opts)
         return nil
     end
 
+    -- We cannot use vim regexes directly in the tight loop below, they are slow and do not
+    -- support concurrent calls, crashing neovim. So we convert them to Lua patterns which use
+    -- % for escaping instead of \.
     local matchers = {}
     for k, v in pairs(resolved) do
         local compiled = vim.fn.glob2regpat(k)
